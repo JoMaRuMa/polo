@@ -1,0 +1,120 @@
+name: Salesforce CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'force-app/**'
+      - 'manifest/**'
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'force-app/**'
+      - 'manifest/**'
+
+env:
+  SF_CLI_URL: https://developer.salesforce.com/media/salesforce-cli/sf/channels/stable/sf-linux-x64.tar.xz
+
+jobs:
+  # ─── Validate on every PR ────────────────────────────────────────────────────
+  validate:
+    name: Validate (check-only deploy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Salesforce CLI
+        run: |
+          wget -q $SF_CLI_URL -O sf.tar.xz
+          mkdir sf-cli
+          tar xJf sf.tar.xz -C sf-cli --strip-components 1
+          echo "$PWD/sf-cli/bin" >> $GITHUB_PATH
+
+      - name: Authenticate to sandbox
+        run: |
+          echo "${{ secrets.SANDBOX_AUTH_URL }}" > auth.txt
+          sf org login sfdx-url --sfdx-url-file auth.txt --alias sandbox
+          rm -f auth.txt
+
+      - name: Validate deployment (check-only + run local tests)
+        run: |
+          sf project deploy validate \
+            --target-org sandbox \
+            --source-dir force-app \
+            --test-level RunLocalTests \
+            --wait 30
+
+  # ─── Deploy to sandbox on develop merge ──────────────────────────────────────
+  deploy-sandbox:
+    name: Deploy to Sandbox
+    needs: validate
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: sandbox
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Salesforce CLI
+        run: |
+          wget -q $SF_CLI_URL -O sf.tar.xz
+          mkdir sf-cli
+          tar xJf sf.tar.xz -C sf-cli --strip-components 1
+          echo "$PWD/sf-cli/bin" >> $GITHUB_PATH
+
+      - name: Authenticate to sandbox
+        run: |
+          echo "${{ secrets.SANDBOX_AUTH_URL }}" > auth.txt
+          sf org login sfdx-url --sfdx-url-file auth.txt --alias sandbox
+          rm -f auth.txt
+
+      - name: Deploy to sandbox
+        run: |
+          sf project deploy start \
+            --target-org sandbox \
+            --source-dir force-app \
+            --test-level RunLocalTests \
+            --wait 30
+
+  # ─── Deploy to production on main merge ──────────────────────────────────────
+  deploy-production:
+    name: Deploy to Production
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Salesforce CLI
+        run: |
+          wget -q $SF_CLI_URL -O sf.tar.xz
+          mkdir sf-cli
+          tar xJf sf.tar.xz -C sf-cli --strip-components 1
+          echo "$PWD/sf-cli/bin" >> $GITHUB_PATH
+
+      - name: Authenticate to production
+        run: |
+          echo "${{ secrets.PROD_AUTH_URL }}" > auth.txt
+          sf org login sfdx-url --sfdx-url-file auth.txt --alias prod
+          rm -f auth.txt
+
+      - name: Validate deployment
+        run: |
+          sf project deploy validate \
+            --target-org prod \
+            --source-dir force-app \
+            --test-level RunLocalTests \
+            --wait 30
+
+      - name: Quick deploy (re-use validated deployment)
+        run: |
+          DEPLOY_ID=$(sf project deploy report --json 2>/dev/null | jq -r '.result.id // empty')
+          if [ -n "$DEPLOY_ID" ]; then
+            sf project deploy quick --job-id "$DEPLOY_ID" --target-org prod --wait 30
+          else
+            sf project deploy start \
+              --target-org prod \
+              --source-dir force-app \
+              --test-level RunLocalTests \
+              --wait 30
+          fi
